@@ -7,10 +7,9 @@ import (
 
 type CreateOrderResult struct {
 	ProviderOrderID string
-	Status string
+	Status          string
 }
 
 type Gateway interface {
-	CreateOrder (ctx context.Context, amount decimal.Decimal, currency, recipt string) (CreateOrderResult, error)
-
+	CreateOrder(ctx context.Context, amount decimal.Decimal, currency, recipt string) (CreateOrderResult, error)
 }

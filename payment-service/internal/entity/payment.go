@@ -16,15 +16,16 @@ const (
 )
 
 type Payment struct {
-	ID         uuid.UUID
-	OrderID    uuid.UUID
-	CustomerID uuid.UUID
-	Amount     decimal.Decimal
-	Currency   string
-	Status     PaymentStatus
-	Version    int
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID              uuid.UUID
+	OrderID         uuid.UUID
+	CustomerID      uuid.UUID
+	Amount          decimal.Decimal
+	Currency        string
+	Status          PaymentStatus
+	Version         int
+	RazorpayOrderID string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 func NewPaymentFromOrder(orderID, customerID uuid.UUID, amount decimal.Decimal, currency string) Payment {

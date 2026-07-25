@@ -14,6 +14,7 @@ import (
 	"gopay/payment-service/internal/config"
 	"gopay/payment-service/internal/consumer"
 	"gopay/payment-service/internal/controller"
+	"gopay/payment-service/internal/gateway"
 	"gopay/payment-service/internal/middleware"
 	"gopay/payment-service/internal/provider"
 	"gopay/payment-service/internal/repository"
@@ -26,16 +27,10 @@ func main() {
 	cfg := config.Load()
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	if cfg.RazorpayWebhookSecret == "" {
-		logger.Warn("webhook secret is empty or not set ")
+		logger.Warn("webhook secret is empty or not set")
 	}
-	logger.Warn("")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	healthController := controller.NewHealthController()
-	webhookController := controller.NewWebhookController(logger)
-	verifyRazorpay := middleware.VerifyRazorpay(cfg.RazorpayWebhookSecret)
-	router := server.NewRouter(healthController, webhookController, verifyRazorpay)
 
 	db, sqlDB, err := provider.NewPostgresDB(cfg.PostgresDSN)
 	if err != nil {
@@ -45,7 +40,20 @@ func main() {
 	defer sqlDB.Close()
 
 	paymentRepo := repository.NewGormPaymentRepository(db)
-	createPaymentUsecase := usecase.NewCreatePaymentFromOrderUsecase(paymentRepo, cfg.MockPaymentOutcome)
+	razorpayGateway := gateway.NewRazorpayClient(
+		cfg.RazorpayBaseURL,
+		cfg.RazorpayKeyID,
+		cfg.RazorpayKeySecret,
+	)
+	createPaymentUsecase := usecase.NewCreatePaymentFromOrderUsecase(paymentRepo, razorpayGateway)
+
+	// HTTP wiring — built AFTER paymentRepo exists, because the dependency
+	// chain flows repo → usecase → controller → router.
+	healthController := controller.NewHealthController()
+	handleWebhookUsecase := usecase.NewHandleRazorpayWebhookUsecase(paymentRepo)
+	webhookController := controller.NewWebhookController(logger, handleWebhookUsecase)
+	verifyRazorpay := middleware.VerifyRazorpay(cfg.RazorpayWebhookSecret)
+	router := server.NewRouter(healthController, webhookController, verifyRazorpay)
 
 	redisClient, err := provider.NewRedisClient(ctx, cfg.RedisAddr)
 	if err != nil {
@@ -100,31 +108,22 @@ func main() {
 			stop()
 		}
 	}()
-	<-ctx.Done()
-	logger.Info("payment-service shuttting down")
-	shutdownCtx, cancle := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancle()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		logger.Error("http server shutdown", slog.String("error", err.Error()))
-	}
-	wg.Wait()
-	go func() {
-		logger.Info("payment-service started",
-			slog.String("env", cfg.AppEnv),
-			slog.String("topic", cfg.OrderCreatedTopic),
-			slog.String("group_id", cfg.ConsumerGroupID),
-			slog.String("addr", cfg.HTTPAddr()),
-		)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("payment service stopped", slog.String("error", err.Error()))
-			stop()
-		}
-
-	}()
+	logger.Info("payment-service started",
+		slog.String("env", cfg.AppEnv),
+		slog.String("topic", cfg.OrderCreatedTopic),
+		slog.String("group_id", cfg.ConsumerGroupID),
+		slog.String("addr", cfg.HTTPAddr()),
+	)
 
 	<-ctx.Done()
 
 	logger.Info("payment-service shutting down")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		logger.Error("http server shutdown", slog.String("error", err.Error()))
+	}
 
 	wg.Wait()
 }

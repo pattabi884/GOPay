@@ -9,12 +9,13 @@ import (
 	"github.com/shopspring/decimal"
 
 	"gopay/payment-service/internal/entity"
+	"gopay/payment-service/internal/gateway"
 	"gopay/pkg/apperrors"
 )
 
 type PaymentRepository interface {
-	CreateSettledIfNotExists(ctx context.Context, payment entity.Payment) (bool, error)
-	CreateFailedIfNotExists(ctx context.Context, payment entity.Payment, reason string) (bool, error)
+	CreateProcessingIfNotExists(ctx context.Context, payment entity.Payment) (bool, error)
+	//CreateFailedIfNotExists(ctx context.Context, payment entity.Payment, reason string) (bool, error)
 }
 
 type CreatePaymentFromOrderInput struct {
@@ -31,13 +32,13 @@ type CreatePaymentFromOrderResult struct {
 
 type CreatePaymentFromOrderUsecase struct {
 	paymentRepo PaymentRepository
-	mockOutcome string
+	gateway     gateway.Gateway
 }
 
-func NewCreatePaymentFromOrderUsecase(paymentRepo PaymentRepository, mockOutcome string) *CreatePaymentFromOrderUsecase {
+func NewCreatePaymentFromOrderUsecase(paymentRepo PaymentRepository, gw gateway.Gateway) *CreatePaymentFromOrderUsecase {
 	return &CreatePaymentFromOrderUsecase{
 		paymentRepo: paymentRepo,
-		mockOutcome: strings.ToLower(strings.TrimSpace(mockOutcome)),
+		gateway:     gw,
 	}
 }
 
@@ -53,30 +54,28 @@ func (u *CreatePaymentFromOrderUsecase) Execute(
 	if len(currency) != 3 {
 		return CreatePaymentFromOrderResult{}, fmt.Errorf("validate currency: %w", apperrors.ErrInvalidInput)
 	}
+	payment := entity.NewPaymentFromOrder(input.OrderID, input.CustomerID, input.Amount, currency)
 
-	payment := entity.NewPaymentFromOrder(
-		input.OrderID,
-		input.CustomerID,
-		input.Amount,
-		currency,
-	)
-
-	var created bool
-	var err error
-
-	switch u.mockOutcome {
-	case "failed":
-		created, err = u.paymentRepo.CreateFailedIfNotExists(ctx, payment, "mock payment failure")
-	default:
-		created, err = u.paymentRepo.CreateSettledIfNotExists(ctx, payment)
+	// ORDERING DECISION (interview answer, in code):
+	// Razorpay FIRST, insert SECOND. A crash between them leaves an orphan
+	// Razorpay order — inert, unpayable (its id is never handed out), free.
+	// The reverse order leaves a 'processing' row with no gateway id that
+	// redelivery can never repair (OnConflict skips it) — stuck forever.
+	// A DB transaction CANNOT fix this: Postgres can't roll back an HTTP
+	// call. Atomicity ends at the database boundary — same law that makes
+	// the outbox relay exist.
+	res, err := u.gateway.CreateOrder(ctx, payment.Amount, payment.Currency, payment.OrderID.String())
+	if err != nil {
+		return CreatePaymentFromOrderResult{}, fmt.Errorf("create gateway order: %w", err)
 	}
 
+	payment.RazorpayOrderID = res.ProviderOrderID
+
+	created, err := u.paymentRepo.CreateProcessingIfNotExists(ctx, payment)
 	if err != nil {
 		return CreatePaymentFromOrderResult{}, fmt.Errorf("create payment from order: %w", err)
 	}
 
-	return CreatePaymentFromOrderResult{
-		OrderID: input.OrderID,
-		Created: created,
-	}, nil
+	return CreatePaymentFromOrderResult{OrderID: input.OrderID, Created: created}, nil
+
 }
