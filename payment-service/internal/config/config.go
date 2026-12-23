@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -17,6 +18,8 @@ type Config struct {
 	RazorpayKeyID         string
 	RazorpayKeySecret     string
 	RazorpayBaseURL       string
+	PlatformFeeBps        int64
+	DLQTopic              string
 }
 
 func Load() Config {
@@ -31,7 +34,11 @@ func Load() Config {
 		RazorpayWebhookSecret: getEnv("RAZORPAY_WEBHOOK_SECRET", ""),
 		RazorpayKeySecret:     getEnv("RAZORPAY_KEY_SECRET", ""),
 		RazorpayKeyID:         getEnv("RAZORPAY_KEY_ID", ""),
-		RazorpayBaseURL:       getEnv("RAZORPAY_BASE_URL", "https://api.razorpay.com"),
+		// Local default is the fake Razorpay in tools/fakerazorpay. For the
+		// real thing use https://api.razorpay.com with TEST-mode keys.
+		RazorpayBaseURL: getEnv("RAZORPAY_BASE_URL", "http://127.0.0.1:9000"),
+		PlatformFeeBps:  getEnvInt("PLATFORM_FEE_BPS", 200),
+		DLQTopic:        getEnv("DLQ_TOPIC", "audit.dlq"),
 	}
 }
 
@@ -56,6 +63,14 @@ func (c Config) KafkaBrokersList() []string {
 func getEnv(key, fallback string) string {
 	value := os.Getenv(key)
 	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func getEnvInt(key string, fallback int64) int64 {
+	value, err := strconv.ParseInt(os.Getenv(key), 10, 64)
+	if err != nil {
 		return fallback
 	}
 	return value

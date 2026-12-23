@@ -2,33 +2,34 @@ package provider
 
 import (
 	"context"
-	"gopay/pkg/outbox"
 	"log/slog"
 	"strconv"
 	"time"
 
 	"github.com/segmentio/kafka-go"
+
+	"gopay/pkg/kafkax"
+	"gopay/pkg/outbox"
 )
 
+// KafkaPublisher is the outbox relay's Publisher: it turns one outbox row
+// into one Kafka message.
 type KafkaPublisher struct {
 	writer *kafka.Writer
 	logger *slog.Logger
 }
 
 func NewKafkaPublisher(brokers []string, logger *slog.Logger) *KafkaPublisher {
-	return &KafkaPublisher{
-		writer: &kafka.Writer{
-			Addr:         kafka.TCP(brokers...), //this expands the []string into seperate arguments ofr kafka.TCP
-			RequiredAcks: kafka.RequireAll,      //this ensures that kafka confirms all in sync replies the relay should mark an outbox row published after Kafka confirms durability
-			Async:        false,
-		},
-		logger: logger,
-	}
+	// acks=all and synchronous: Publish returns only once Kafka has the
+	// message durably, so the relay can safely mark the row published.
+	return &KafkaPublisher{writer: kafkax.NewWriter(brokers), logger: logger}
 }
 
 func (p *KafkaPublisher) Publish(ctx context.Context, event outbox.Event) error {
 	msg := kafka.Message{
 		Topic: eventTopic(event.EventType),
+		// Keying by order id puts every event of one order on the same
+		// partition, so they are read in the order they were written.
 		Key:   []byte(event.AggregateID.String()),
 		Value: event.Payload,
 		Time:  time.Now().UTC(),

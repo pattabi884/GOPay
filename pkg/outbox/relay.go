@@ -1,3 +1,22 @@
+// Package outbox implements the transactional outbox relay.
+//
+// The problem: a service must change its database AND tell Kafka about it.
+// Two systems cannot be updated atomically, so a crash between the two writes
+// either loses the event or announces something that never happened.
+//
+// The fix: write the event into an outbox_events table in the SAME database
+// transaction as the business change. Either both commit or neither does.
+// Then this relay, running in the background, copies committed outbox rows
+// to Kafka and marks them published.
+//
+// Fast path: a cursor in Redis remembers the last id published, so each poll
+// is an index seek (id > cursor) instead of a scan.
+// Safety net: ids are handed out when a row is INSERTed, but transactions can
+// COMMIT in a different order. A row with a smaller id can appear after the
+// cursor has already moved past it. Every SweepEvery polls, publishSweep looks
+// for unpublished rows older than SweepGrace, ignoring the cursor, and
+// publishes those laggards. The cursor is an optimisation; the published flag
+// is the truth.
 package outbox
 
 import (
@@ -12,6 +31,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
+
+	"gopay/pkg/faultpoint"
 )
 
 type Event struct {
@@ -149,6 +170,7 @@ func (r *Relay) publishSweep(ctx context.Context) error {
 		if err := r.publisher.Publish(ctx, event); err != nil {
 			return fmt.Errorf("publish laggard event %d: %w", row.ID, err)
 		}
+		faultpoint.Hit(faultpoint.RelayAfterPublishBeforeMark)
 		if err := r.markPublished(ctx, row.ID); err != nil {
 			return fmt.Errorf("mark laggard event %d published: %w", row.ID, err)
 		}
@@ -189,9 +211,15 @@ func (r *Relay) publishBatch(ctx context.Context) error {
 		if err := r.publisher.Publish(ctx, event); err != nil {
 			return fmt.Errorf("publish event %d: %w", row.ID, err)
 		}
+		// Crash here: Kafka has the event, the row still says unpublished.
+		// After restart it is published AGAIN. Consumers dedupe, so that's safe.
+		faultpoint.Hit(faultpoint.RelayAfterPublishBeforeMark)
 		if err := r.markPublished(ctx, row.ID); err != nil {
 			return fmt.Errorf("mark event %d published: %w", row.ID, err)
 		}
+		// Crash here: the row says published, the cursor lags behind. The
+		// next query skips published rows, so the lag is harmless.
+		faultpoint.Hit(faultpoint.RelayAfterMarkBeforeCursor)
 		if err := r.saveCursor(ctx, row.ID); err != nil {
 			return fmt.Errorf("save cursor %d: %w", row.ID, err)
 		}

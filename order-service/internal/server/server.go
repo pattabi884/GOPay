@@ -16,6 +16,7 @@ func NewRouter(
 
 	router.GET("/healthz/live", healthController.Live)
 	router.POST("/orders", orderController.Create)
+	router.GET("/orders/:id", orderController.Get)
 
 	return router
 }

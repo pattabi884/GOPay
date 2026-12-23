@@ -24,7 +24,8 @@ type razorpayCreateOrderResponse struct {
 	Status string `json:"status"`
 }
 
-//the real plug Lower case feilds construction goes thruhh newrazorpayclient
+// RazorpayClient is the real adapter. Fields are lower-case (private), so the
+// only way to build one is NewRazorpayClient.
 
 type RazorpayClient struct {
 	baseURL    string
@@ -48,14 +49,14 @@ func (r *RazorpayClient) CreateOrder(
 	ctx context.Context,
 	amount decimal.Decimal,
 	currency,
-	recipt string) (CreateOrderResult, error) {
-	//razor pay sends paise we deal in rupees
+	receipt string) (CreateOrderResult, error) {
+	// Razorpay counts in paise; we store rupees.
 	paise := amount.Mul(decimal.NewFromInt(100)).IntPart()
 	//here the struct gets converted to json bytes
 	payload, err := json.Marshal(razorpayCreateOrderRequest{
 		Amount:   paise,
 		Currency: currency,
-		Receipt:  recipt,
+		Receipt:  receipt,
 	})
 	if err != nil {
 		return CreateOrderResult{}, fmt.Errorf("marshal create order request: %w", err)

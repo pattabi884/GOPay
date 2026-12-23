@@ -5,10 +5,20 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"github.com/gin-gonic/gin"
 	"io"
 	"net/http"
+
+	"github.com/gin-gonic/gin"
 )
+
+// Sign returns the hex HMAC-SHA256 of body with secret: exactly what
+// Razorpay puts in X-Razorpay-Signature. Exported so tests and the fake
+// Razorpay can produce valid signatures with the same code.
+func Sign(secret string, body []byte) string {
+	h := hmac.New(sha256.New, []byte(secret))
+	_, _ = h.Write(body)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 func VerifyRazorpay(secret string) gin.HandlerFunc {
 	//this closure remebes the secret forever
@@ -17,12 +27,12 @@ func VerifyRazorpay(secret string) gin.HandlerFunc {
 		signature := c.GetHeader("X-Razorpay-Signature")
 		if signature == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error": "missiong razorpay signature",
+				"error": "missing razorpay signature",
 			})
 			return
 		}
 
-		//razorpay computs the sign suing the req body which is a stream of bytes
+		// razorpay computes the signature over the request body, which is a stream of bytes
 		body, err := io.ReadAll(c.Request.Body)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
@@ -31,12 +41,9 @@ func VerifyRazorpay(secret string) gin.HandlerFunc {
 			return
 		}
 
-		h := hmac.New(sha256.New, []byte(secret))
-		//write never actully returns an error but the function has a return type of int,err
-		_, _ = h.Write(body)
-		computed := h.Sum(nil)
-		//razorpay sends hexadecimal so
-		computedHex := hex.EncodeToString(computed)
+		// HMAC over the RAW bytes, before anything parses them. Razorpay
+		// signed these exact bytes; re-encoded JSON would not match.
+		computedHex := Sign(secret, body)
 
 		if !hmac.Equal(
 			[]byte(signature),

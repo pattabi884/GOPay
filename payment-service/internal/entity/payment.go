@@ -5,6 +5,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
+
+	"gopay/payment-service/internal/risk"
 )
 
 type PaymentStatus string
@@ -24,8 +26,10 @@ type Payment struct {
 	Status          PaymentStatus
 	Version         int
 	RazorpayOrderID string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// Risk is filled by the rule-based scorer when the payment is created.
+	Risk      risk.Assessment
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 func NewPaymentFromOrder(orderID, customerID uuid.UUID, amount decimal.Decimal, currency string) Payment {
@@ -39,6 +43,7 @@ func NewPaymentFromOrder(orderID, customerID uuid.UUID, amount decimal.Decimal, 
 		Currency:   currency,
 		Status:     PaymentStatusProcessing,
 		Version:    1,
+		Risk:       risk.Assessment{Reasons: []risk.Reason{}},
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}

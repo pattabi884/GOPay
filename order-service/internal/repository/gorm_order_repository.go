@@ -13,6 +13,7 @@ import (
 
 	"gopay/order-service/internal/entity"
 	"gopay/pkg/apperrors"
+	"gopay/pkg/faultpoint"
 )
 
 type GormOrderRepository struct {
@@ -69,6 +70,10 @@ func (r *GormOrderRepository) Create(ctx context.Context, order entity.Order) er
 		if err := tx.Create(&orderModel).Error; err != nil {
 			return fmt.Errorf("insert order: %v: %w", err, apperrors.ErrInternal)
 		}
+		// Crash here: the order row is written but not committed. Postgres
+		// rolls the whole transaction back, so there is no order without
+		// its event (and no event without its order).
+		faultpoint.Hit(faultpoint.OrderAfterInsertBeforeOutbox)
 		if err := tx.Create(&outboxModel).Error; err != nil {
 			return fmt.Errorf("insert outbox event: %v: %w", err, apperrors.ErrInternal)
 		}
@@ -80,7 +85,9 @@ func (r *GormOrderRepository) Create(ctx context.Context, order entity.Order) er
 	return nil
 }
 
-// !Mark confirmed comes form payment service and confirms that the payment was succesful
+// MarkConfirmed runs when payment-service reports that the payment succeeded.
+// It is a compare-and-set: only a pending order can become confirmed, so a
+// duplicate event changes nothing and a contradictory one is an ErrConflict.
 func (r *GormOrderRepository) MarkConfirmed(ctx context.Context, orderID uuid.UUID) (bool, error) {
 	result := r.db.WithContext(ctx).
 		Model(&orderModel{}).
@@ -156,6 +163,33 @@ func (r *GormOrderRepository) MarkCancelled(ctx context.Context, orderID uuid.UU
 	}
 
 	return false, fmt.Errorf("order cannot be cancelled from status %s: %w", existing.Status, apperrors.ErrConflict)
+}
+
+// FindByID loads one order.
+func (r *GormOrderRepository) FindByID(ctx context.Context, orderID uuid.UUID) (entity.Order, error) {
+	var model orderModel
+	err := r.db.WithContext(ctx).Where("id = ?", orderID).First(&model).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return entity.Order{}, fmt.Errorf("order %s: %w", orderID, apperrors.ErrNotFound)
+	}
+	if err != nil {
+		return entity.Order{}, fmt.Errorf("load order: %v: %w", err, apperrors.ErrInternal)
+	}
+	return toOrderEntity(model), nil
+}
+
+func toOrderEntity(model orderModel) entity.Order {
+	return entity.Order{
+		ID:         model.ID,
+		CustomerID: model.CustomerID,
+		ProductID:  model.ProductID,
+		Amount:     model.Amount,
+		Currency:   model.Currency,
+		Status:     entity.OrderStatus(model.Status),
+		Version:    model.Version,
+		CreatedAt:  model.CreatedAt,
+		UpdatedAt:  model.UpdatedAt,
+	}
 }
 
 func toOrderModel(order entity.Order) orderModel {
