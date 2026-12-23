@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"gopay/payment-service/internal/usecase"
+	"gopay/pkg/faultpoint"
 )
 
 type WebhookController struct {
@@ -34,7 +35,7 @@ type razorpayWebhookPayload struct {
 	} `json:"payload"`
 }
 
-//acess reads like the JSON path p.payload.Payment.Entity.OrderID
+// access reads like the JSON path p.payload.Payment.Entity.OrderID
 
 func (w *WebhookController) HandleRazorpay(ctx *gin.Context) {
 	eventID := ctx.GetHeader("x-razorpay-event-id")
@@ -59,11 +60,16 @@ func (w *WebhookController) HandleRazorpay(ctx *gin.Context) {
 	})
 	if err != nil {
 		//error (DB down or conflict) Internal server 5xx
-		// our rool back tx handles the non 200x
+		// Our transaction rolled back, and a non-2xx makes Razorpay retry.
 		w.logger.Error("handle razorpay webhook", slog.String("error", err.Error()))
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 		return
 	}
+	// Crash here: our transaction is committed but Razorpay never gets its
+	// 200, so it sends the same webhook again. The inbox row (unique
+	// event_id) turns that retry into a no-op.
+	faultpoint.Hit(faultpoint.WebhookAfterCommitBeforeRespond)
+
 	w.logger.Info("razorpay webhook handled",
 		slog.String("event", payload.Event),
 		slog.String("event_id", eventID),

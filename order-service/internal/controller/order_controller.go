@@ -13,12 +13,24 @@ import (
 
 type OrderController struct {
 	createOrderUsecase *usecase.CreateOrderUsecase
+	getOrderUsecase    *usecase.GetOrderUsecase
 }
 
-func NewOrderController(createOrderUsecase *usecase.CreateOrderUsecase) *OrderController {
+func NewOrderController(createOrderUsecase *usecase.CreateOrderUsecase, getOrderUsecase *usecase.GetOrderUsecase) *OrderController {
 	return &OrderController{
 		createOrderUsecase: createOrderUsecase,
+		getOrderUsecase:    getOrderUsecase,
 	}
+}
+
+// Get handles GET /orders/:id.
+func (c *OrderController) Get(ctx *gin.Context) {
+	order, err := c.getOrderUsecase.Execute(ctx.Request.Context(), ctx.Param("id"))
+	if err != nil {
+		ctx.JSON(mapErrorToStatus(err), gin.H{"error": errorMessage(err)})
+		return
+	}
+	ctx.JSON(http.StatusOK, toOrderResponse(order))
 }
 
 func (c *OrderController) Create(ctx *gin.Context) {

@@ -36,11 +36,11 @@ func (u *ConfirmOrderFromPaymentUsecase) Execute(
 	input ConfirmOrderFromPaymentInput,
 ) (ConfirmOrderFromPaymentResult, error) {
 	if input.OrderID == uuid.Nil || input.PaymentID == uuid.Nil {
-		return ConfirmOrderFromPaymentResult{}, fmt.Errorf("vaildate payment settled event: %w", apperrors.ErrInvalidInput)
+		return ConfirmOrderFromPaymentResult{}, fmt.Errorf("validate payment settled event: %w", apperrors.ErrInvalidInput)
 	}
 	updated, err := u.orderRepo.MarkConfirmed(ctx, input.OrderID)
 	if err != nil {
-		return ConfirmOrderFromPaymentResult{}, fmt.Errorf("confirm order form payment: %w", err)
+		return ConfirmOrderFromPaymentResult{}, fmt.Errorf("confirm order from payment: %w", err)
 	}
 	return ConfirmOrderFromPaymentResult{
 		OrderID: input.OrderID,

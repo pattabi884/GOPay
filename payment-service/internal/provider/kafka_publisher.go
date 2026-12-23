@@ -8,6 +8,7 @@ import (
 
 	"github.com/segmentio/kafka-go"
 
+	"gopay/pkg/kafkax"
 	"gopay/pkg/outbox"
 )
 
@@ -17,14 +18,7 @@ type KafkaPublisher struct {
 }
 
 func NewKafkaPublisher(brokers []string, logger *slog.Logger) *KafkaPublisher {
-	return &KafkaPublisher{
-		writer: &kafka.Writer{
-			Addr:         kafka.TCP(brokers...),
-			RequiredAcks: kafka.RequireAll,
-			Async:        false,
-		},
-		logger: logger,
-	}
+	return &KafkaPublisher{writer: kafkax.NewWriter(brokers), logger: logger}
 }
 
 func (p *KafkaPublisher) Publish(ctx context.Context, event outbox.Event) error {
@@ -41,7 +35,7 @@ func (p *KafkaPublisher) Publish(ctx context.Context, event outbox.Event) error 
 	if err := p.writer.WriteMessages(ctx, msg); err != nil {
 		return err
 	}
-	p.logger.Info("kafak event published",
+	p.logger.Info("kafka event published",
 		slog.Int64("event_id", event.ID),
 		slog.String("event_type", event.EventType),
 		slog.String("topic", msg.Topic),

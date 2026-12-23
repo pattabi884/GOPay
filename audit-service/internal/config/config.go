@@ -15,6 +15,9 @@ type Config struct {
 	OrderCreatedGroupID   string
 	PaymentSettledGroupID string
 	PaymentFailedGroupID  string
+	DLQTopic              string
+	DLQGroupID            string
+	HTTPPort              string
 }
 
 func Load() Config {
@@ -28,6 +31,9 @@ func Load() Config {
 		OrderCreatedGroupID:   getEnv("AUDIT_ORDER_CREATED_GROUP_ID", "audit-service-order-created-v1"),
 		PaymentSettledGroupID: getEnv("AUDIT_PAYMENT_SETTLED_GROUP_ID", "audit-service-payment-settled-v1"),
 		PaymentFailedGroupID:  getEnv("AUDIT_PAYMENT_FAILED_GROUP_ID", "audit-service-payment-failed-v1"),
+		DLQTopic:              getEnv("DLQ_TOPIC", "audit.dlq"),
+		DLQGroupID:            getEnv("AUDIT_DLQ_GROUP_ID", "audit-service-dlq-v1"),
+		HTTPPort:              getEnv("AUDIT_SERVICE_PORT", "8083"),
 	}
 }
 

@@ -12,16 +12,21 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"gopay/payment-service/internal/accounting"
 	"gopay/payment-service/internal/entity"
+	"gopay/payment-service/internal/risk"
 	"gopay/pkg/apperrors"
+	"gopay/pkg/faultpoint"
+	"gopay/pkg/ledger"
 )
 
 type GormPaymentRepository struct {
-	db *gorm.DB
+	db             *gorm.DB
+	platformFeeBps int64 // our cut of each settled payment, in basis points (200 = 2%)
 }
 
-func NewGormPaymentRepository(db *gorm.DB) *GormPaymentRepository {
-	return &GormPaymentRepository{db: db}
+func NewGormPaymentRepository(db *gorm.DB, platformFeeBps int64) *GormPaymentRepository {
+	return &GormPaymentRepository{db: db, platformFeeBps: platformFeeBps}
 }
 
 type paymentModel struct {
@@ -33,6 +38,9 @@ type paymentModel struct {
 	Status          string          `gorm:"type:varchar(20);not null"`
 	Version         int             `gorm:"not null"`
 	RazorpayOrderID *string         `gorm:"type:text"`
+	RiskScore       int             `gorm:"not null"`
+	RiskFlagged     bool            `gorm:"not null"`
+	RiskReasons     []byte          `gorm:"type:jsonb;not null"`
 	CreatedAt       time.Time       `gorm:"not null"`
 	UpdatedAt       time.Time       `gorm:"not null"`
 }
@@ -101,7 +109,14 @@ func toPaymentModel(payment entity.Payment) paymentModel {
 	if payment.RazorpayOrderID != "" {
 		razorpayOrderID = &payment.RazorpayOrderID
 	}
+	reasons, _ := json.Marshal(payment.Risk.Reasons) // a []Reason always marshals
+	if payment.Risk.Reasons == nil {
+		reasons = []byte("[]")
+	}
 	return paymentModel{
+		RiskScore:       payment.Risk.Score,
+		RiskFlagged:     payment.Risk.Flagged,
+		RiskReasons:     reasons,
 		ID:              payment.ID,
 		OrderID:         payment.OrderID,
 		CustomerID:      payment.CustomerID,
@@ -120,6 +135,7 @@ func (r *GormPaymentRepository) applyWebhookOutcome(
 	eventID, razorpayOrderID string,
 	inboxEventType string, // ← new: the webhook's own type, for the inbox record
 	targetStatus entity.PaymentStatus,
+	postLedger func(tx *gorm.DB, p entity.Payment) error, // nil = no money moves
 	buildPayload func(entity.Payment) (json.RawMessage, string, error),
 ) (bool, error) {
 	applied := false
@@ -140,6 +156,10 @@ func (r *GormPaymentRepository) applyWebhookOutcome(
 		if res.RowsAffected == 0 {
 			return nil // seen this exact delivery before — idempotent no-op
 		}
+
+		// Crash here: the inbox row is not committed yet, so it rolls back
+		// with everything else and Razorpay's retry is processed normally.
+		faultpoint.Hit(faultpoint.WebhookAfterInboxBeforeFlip)
 
 		// STEP 2 — CAS FLIP. Your MarkConfirmed, keyed by razorpay_order_id.
 		// WHERE status='processing' makes the transition one-way and one-time.
@@ -179,13 +199,25 @@ func (r *GormPaymentRepository) applyWebhookOutcome(
 		}
 		applied = true
 
-		// STEP 3 — OUTBOX, same tx. Load the flipped row, build the event
-		// your order-service already knows how to consume.
+		// Load the flipped row so the event carries its final state.
 		var flipped paymentModel
 		if err := tx.Where("razorpay_order_id = ?", razorpayOrderID).First(&flipped).Error; err != nil {
 			return fmt.Errorf("load flipped payment: %v: %w", err, apperrors.ErrInternal)
 		}
-		payload, eventType, err := buildPayload(toPaymentEntity(flipped))
+		payment := toPaymentEntity(flipped)
+
+		// STEP 3 — LEDGER, same tx. Money moves in the same commit as the
+		// status flip, so there can never be a "completed" payment with no
+		// ledger entry, or a ledger entry for a payment that didn't complete.
+		if postLedger != nil {
+			if err := postLedger(tx, payment); err != nil {
+				return err
+			}
+		}
+		faultpoint.Hit(faultpoint.WebhookAfterLedgerBeforeOutbox)
+
+		// STEP 4 — OUTBOX, same tx (see below).
+		payload, eventType, err := buildPayload(payment)
 		if err != nil {
 			return err
 		}
@@ -197,8 +229,8 @@ func (r *GormPaymentRepository) applyWebhookOutcome(
 			return fmt.Errorf("insert webhook outbox event: %v: %w", err, apperrors.ErrInternal)
 		}
 		return nil
-		// Commit: inbox + flip + outbox become true TOGETHER, or not at all.
-		// Week 3 will crash between these lines and prove exactly that.
+		// Commit: inbox + flip + ledger + outbox become true TOGETHER, or not
+		// at all. The chaos harness crashes between these lines to prove it.
 	})
 	if err != nil {
 		return false, fmt.Errorf("apply webhook outcome: %w", err)
@@ -212,7 +244,10 @@ func toPaymentEntity(model paymentModel) entity.Payment {
 	if model.RazorpayOrderID != nil {
 		razorpayOrderID = *model.RazorpayOrderID
 	}
+	reasons := []risk.Reason{}
+	_ = json.Unmarshal(model.RiskReasons, &reasons)
 	return entity.Payment{
+		Risk:            risk.Assessment{Score: model.RiskScore, Flagged: model.RiskFlagged, Reasons: reasons},
 		ID:              model.ID,
 		OrderID:         model.OrderID,
 		CustomerID:      model.CustomerID,
@@ -228,6 +263,17 @@ func toPaymentEntity(model paymentModel) entity.Payment {
 
 func (r *GormPaymentRepository) SettleFromWebhook(ctx context.Context, eventID, razorpayOrderID, razorpayPaymentID string) (bool, error) {
 	return r.applyWebhookOutcome(ctx, eventID, razorpayOrderID, "payment.captured", entity.PaymentStatusCompleted,
+		func(tx *gorm.DB, p entity.Payment) error {
+			// The key settle:<payment_id> is UNIQUE in the ledger, so even if
+			// this code somehow ran twice the money would move once.
+			_, err := ledger.Post(ctx, tx, accounting.SettleKey(p.ID),
+				fmt.Sprintf("settle payment %s for order %s (razorpay payment %s)", p.ID, p.OrderID, razorpayPaymentID),
+				accounting.SettlementPostings(p.Amount, p.Currency, r.platformFeeBps))
+			if err != nil {
+				return fmt.Errorf("post settlement to ledger: %v: %w", err, apperrors.ErrInternal)
+			}
+			return nil
+		},
 		func(p entity.Payment) (json.RawMessage, string, error) {
 			payload, err := json.Marshal(entity.NewPaymentSettledPayload(p))
 			if err != nil {
@@ -239,6 +285,7 @@ func (r *GormPaymentRepository) SettleFromWebhook(ctx context.Context, eventID, 
 
 func (r *GormPaymentRepository) FailFromWebhook(ctx context.Context, eventID, razorpayOrderID, reason string) (bool, error) {
 	return r.applyWebhookOutcome(ctx, eventID, razorpayOrderID, "payment.failed", entity.PaymentStatusFailed,
+		nil, // a failed payment moves no money, so nothing goes in the ledger
 		func(p entity.Payment) (json.RawMessage, string, error) {
 			payload, err := json.Marshal(entity.NewPaymentFailedPayload(p, reason))
 			if err != nil {
@@ -246,4 +293,55 @@ func (r *GormPaymentRepository) FailFromWebhook(ctx context.Context, eventID, ra
 			}
 			return payload, entity.PaymentFailedEventType, nil
 		})
+}
+
+// FindByOrderID loads the payment created for an order.
+func (r *GormPaymentRepository) FindByOrderID(ctx context.Context, orderID uuid.UUID) (entity.Payment, error) {
+	var model paymentModel
+	err := r.db.WithContext(ctx).Where("order_id = ?", orderID).First(&model).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return entity.Payment{}, fmt.Errorf("payment for order %s: %w", orderID, apperrors.ErrNotFound)
+	}
+	if err != nil {
+		return entity.Payment{}, fmt.Errorf("load payment: %v: %w", err, apperrors.ErrInternal)
+	}
+	return toPaymentEntity(model), nil
+}
+
+// RiskProfile summarises a customer's earlier payments for the risk rules.
+// One query, using the (customer_id, created_at) index.
+func (r *GormPaymentRepository) RiskProfile(ctx context.Context, customerID uuid.UUID, now time.Time) (risk.Profile, error) {
+	var row struct {
+		Prior  int
+		Recent int
+		Mean   decimal.NullDecimal
+		StdDev decimal.NullDecimal
+	}
+	err := r.db.WithContext(ctx).Raw(`
+		SELECT COUNT(*)                                     AS prior,
+		       COUNT(*) FILTER (WHERE created_at >= ?)       AS recent,
+		       AVG(amount)                                  AS mean,
+		       STDDEV_POP(amount)                           AS std_dev
+		  FROM payments
+		 WHERE customer_id = ? AND created_at < ?`,
+		now.Add(-risk.VelocityWindow), customerID, now).Scan(&row).Error
+	if err != nil {
+		return risk.Profile{}, fmt.Errorf("load risk profile: %v: %w", err, apperrors.ErrInternal)
+	}
+	return risk.Profile{
+		PriorPayments:      row.Prior,
+		RecentPayments:     row.Recent,
+		MeanAmount:         row.Mean.Decimal,
+		StdDevAmount:       row.StdDev.Decimal,
+		HasAmountStatistic: row.Mean.Valid,
+	}, nil
+}
+
+// ExistsForOrder reports whether a payment was already created for orderID.
+func (r *GormPaymentRepository) ExistsForOrder(ctx context.Context, orderID uuid.UUID) (bool, error) {
+	var n int64
+	if err := r.db.WithContext(ctx).Model(&paymentModel{}).Where("order_id = ?", orderID).Count(&n).Error; err != nil {
+		return false, fmt.Errorf("check payment exists: %v: %w", err, apperrors.ErrInternal)
+	}
+	return n > 0, nil
 }

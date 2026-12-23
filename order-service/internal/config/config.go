@@ -15,15 +15,8 @@ type Config struct {
 	PaymentSettledGroupID string
 	PaymentFailedTopic    string
 	PaymentFailedGroupID  string
+	DLQTopic              string
 }
-
-// 1. migration
-// 2. entity/payment.go
-// 3. repository/gorm_payment_repository.go
-// 4. usecase/create_payment_from_order.go
-// 5. consumer update
-// 6. config update
-// 7. main.go wiring
 
 func Load() Config {
 	return Config{
@@ -36,6 +29,7 @@ func Load() Config {
 		PaymentSettledGroupID: getEnv("ORDER_PAYMENT_SETTLED_GROUP_ID", "order-service-payment-settled-v1"),
 		PaymentFailedTopic:    getEnv("PAYMENT_FAILED_TOPIC", "payment.failed"),
 		PaymentFailedGroupID:  getEnv("ORDER_PAYMENT_FAILED_GROUP_ID", "order-service-payment-failed-v1"),
+		DLQTopic:              getEnv("DLQ_TOPIC", "audit.dlq"),
 	}
 }
 
